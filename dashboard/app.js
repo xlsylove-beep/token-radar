@@ -33,36 +33,102 @@
   // and the board's data are visibly the same arithmetic. radar-2:
   // asymmetric growth, maturity bands, breadth (+4% per extra chain,
   // cap +24%), category (lending 1.10, dex/yield 1.08, perpetual 1.05,
-  // staking 1.03, bridge 0.95, else 1.00).
-  function impliedValue(row, model) {
+  // staking 1.03, bridge 0.95, else 1.00). parts() returns every factor
+  // so the detail view can multiply the row out in full; a tweak turns one
+  // knob for the sensitivity view and never touches the board itself.
+  function parts(row, model, tweak) {
+    const t = tweak || {};
     const raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     const growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
-    const weight = growth >= 0 ? model.growth_up_weight : model.growth_down_weight;
-    const growthMult = 1 + (growth / 100) * weight;
+    const upWeight = t.upWeight !== undefined ? t.upWeight : model.growth_up_weight;
+    const downWeight = t.downWeight !== undefined ? t.downWeight : model.growth_down_weight;
+    const growthMult = 1 + (growth / 100) * (growth >= 0 ? upWeight : downWeight);
     const age = row.age_days;
-    const maturity = age === null || age === undefined
-      ? 0.82
-      : age < 90 ? 0.55
-      : age < 180 ? 0.7
-      : age < 365 ? 0.82
-      : age < 730 ? 0.92
-      : 1.0;
+    const maturity = t.flatMaturity !== undefined
+      ? t.flatMaturity
+      : age === null || age === undefined
+        ? 0.82
+        : age < 90 ? 0.55
+        : age < 180 ? 0.7
+        : age < 365 ? 0.82
+        : age < 730 ? 0.92
+        : 1.0;
     const extra = Math.min(Math.max((row.chains ? row.chains.length : 1) - 1, 0), model.breadth_max_extra);
-    const breadth = 1 + extra * model.breadth_per_chain;
+    const breadth = t.noBreadth ? 1 : 1 + extra * model.breadth_per_chain;
     const c = (row.category || '').toLowerCase();
-    const category = c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0
-      ? 1.1
-      : c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0
-        ? 1.08
-        : c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0
-          ? 1.05
-          : c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0
-            ? 1.03
-            : c.indexOf('bridge') >= 0
-              ? 0.95
-              : 1.0;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity * breadth * category));
+    const category = t.neutralCategory
+      ? 1
+      : c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0
+        ? 1.1
+        : c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0
+          ? 1.08
+          : c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0
+            ? 1.05
+            : c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0
+              ? 1.03
+              : c.indexOf('bridge') >= 0
+                ? 0.95
+                : 1.0;
+    const base = t.baseMultiple !== undefined ? t.baseMultiple : model.base_multiple;
+    const implied = Math.max(1, Math.round(row.tvl_usd * base * growthMult * maturity * breadth * category));
+    return { growth: growth, growthMult: growthMult, maturity: maturity, breadth: breadth, category: category, base: base, implied: implied };
   }
+  function impliedValue(row, model) {
+    return parts(row, model).implied;
+  }
+
+  // Sensitivity: the same board re-ranked with one knob turned at a time.
+  // The board itself never changes; this only shows how much of the ranking
+  // is the snapshot and how much is the model's taste. Ranks are recomputed
+  // inside the board's 200 rows with the board's own tiebreak (slug order).
+  const SCENARIOS = [
+    { name: 'Base multiple 0.20 or 0.30', tweak: { baseMultiple: 0.2 }, note: 'a pure scale: every value moves together' },
+    { name: 'Growth weight symmetric 0.50 / 0.50', tweak: { upWeight: 0.5, downWeight: 0.5 }, note: 'downside no longer punished harder' },
+    { name: 'Breadth switched off', tweak: { noBreadth: true }, note: 'multi-chain distribution earns nothing' },
+    { name: 'Category neutral, all 1.00', tweak: { neutralCategory: true }, note: 'fee model earns nothing' },
+    { name: 'Maturity flat at 0.82', tweak: { flatMaturity: 0.82 }, note: 'age earns nothing' }
+  ];
+  function scenarioRanks(tweak) {
+    const scored = DATA.rows.map(function (r) {
+      return { slug: r.slug, implied: parts(r, DATA.model, tweak).implied };
+    });
+    scored.sort(function (a, b) {
+      if (b.implied !== a.implied) return b.implied - a.implied;
+      return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+    });
+    const ranks = {};
+    scored.forEach(function (s, i) { ranks[s.slug] = i + 1; });
+    return ranks;
+  }
+  // Each scenario's summary against the board's ranks, plus every row's
+  // rank range across scenarios for the detail view. Computed once.
+  const sensitivity = (function () {
+    const range = {};
+    DATA.rows.forEach(function (r) { range[r.slug] = [r.rank, r.rank]; });
+    const summary = SCENARIOS.map(function (sc) {
+      const ranks = scenarioRanks(sc.tweak);
+      const moves = DATA.rows.map(function (r) { return Math.abs(ranks[r.slug] - r.rank); });
+      const sortedMoves = moves.slice().sort(function (a, b) { return a - b; });
+      const median = sortedMoves[Math.floor(sortedMoves.length / 2)];
+      const topKept = DATA.rows.filter(function (r) { return r.rank <= 10 && ranks[r.slug] <= 10; }).length;
+      let biggest = DATA.rows[0];
+      DATA.rows.forEach(function (r) {
+        if (Math.abs(ranks[r.slug] - r.rank) > Math.abs(ranks[biggest.slug] - biggest.rank)) biggest = r;
+        if (ranks[r.slug] < range[r.slug][0]) range[r.slug][0] = ranks[r.slug];
+        if (ranks[r.slug] > range[r.slug][1]) range[r.slug][1] = ranks[r.slug];
+      });
+      return {
+        name: sc.name,
+        note: sc.note,
+        topKept: topKept,
+        median: median,
+        biggestName: biggest.name,
+        biggestFrom: biggest.rank,
+        biggestTo: ranks[biggest.slug]
+      };
+    });
+    return { summary: summary, range: range };
+  })();
 
   function h(tag, attrs) {
     const node = document.createElement(tag);
@@ -328,7 +394,36 @@
       h('div', { class: 'formula' },
         'implied = round( tvl_usd x ' + m.base_multiple + ' x growth x maturity x breadth x category ) — growth: upside x ' + m.growth_up_weight + ', downside x ' + m.growth_down_weight + '; maturity: <90d 0.55, <180d 0.70, <365d 0.82, <730d 0.92, else 1.00; breadth: +4% per extra chain, cap +24%; category: lending 1.10, dex/yield 1.08, perpetual 1.05, staking 1.03, bridge 0.95, else 1.00'
       ),
-      h('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed; an unlisted age uses 0.82. Breadth counts chains, category groups by fee model. No protocol name is special-cased. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
+      h('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed; an unlisted age uses 0.82. Breadth counts chains, category groups by fee model. No protocol name is special-cased. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown. Open any row to see its six factors multiplied out in full.' })
+    );
+  }
+
+  function sensitivityBox() {
+    const tbody = h('tbody');
+    sensitivity.summary.forEach(function (s) {
+      tbody.appendChild(h('tr', null,
+        h('td', null, h('div', { class: 'name' }, h('b', { text: s.name }), h('span', { class: 'sub', text: s.note }))),
+        h('td', { class: 'num', text: s.topKept + ' / 10' }),
+        h('td', { class: 'num', text: String(s.median) }),
+        h('td', { class: 'num', text: s.biggestFrom === s.biggestTo ? 'none' : s.biggestName + ' #' + s.biggestFrom + ' to #' + s.biggestTo })
+      ));
+    });
+    return h('section', { class: 'panel model' },
+      h('h2', { text: 'Sensitivity: how much of the ranking is the model?' }),
+      h('p', { class: 'sub', text: 'The same snapshot and the same 200 rows, re-ranked with one knob turned at a time. The board above never changes; this shows which ranks are the snapshot speaking and which are the model\u2019s taste. A rank that survives every scenario is a sturdier signal than one that needs every multiplier to go its way.' }),
+      h('div', { class: 'table-wrap' },
+        h('table', null,
+          h('caption', { class: 'sub', text: 'Each scenario against the board: how many of the top 10 stay in the top 10, the median rank move across all 200 rows, and the single biggest mover.' }),
+          h('thead', null, h('tr', null,
+            h('th', { scope: 'col', text: 'Scenario' }),
+            h('th', { scope: 'col', text: 'Top 10 kept' }),
+            h('th', { scope: 'col', text: 'Median move' }),
+            h('th', { scope: 'col', text: 'Biggest mover' })
+          )),
+          tbody
+        )
+      ),
+      h('p', { class: 'sub', text: 'Open any row: its detail view gives the rank range it holds across these scenarios.' })
     );
   }
 
@@ -350,17 +445,39 @@
       ),
       h('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
+    const p = parts(row, DATA.model);
+    const chainCount = row.chains ? row.chains.length : 0;
+    const notes = [];
+    if (row.change_7d === null || row.change_7d === undefined) {
+      notes.push('Seven-day growth is missing in the snapshot, so it is scored as 0%: the growth multiplier carries no signal for this row.');
+    } else if (row.change_7d > DATA.model.growth_cap || row.change_7d < DATA.model.growth_floor) {
+      notes.push('Growth of ' + pct(row.change_7d) + ' is clamped to ' + pct(p.growth) + ' for scoring, so one week cannot dominate the rank.');
+    }
+    if (row.age_days === null || row.age_days === undefined) {
+      notes.push('Listing age is unknown, so maturity counts as the 0.82 band rather than a measured age.');
+    }
+    if (chainCount === 0) {
+      notes.push('No chain is named in the snapshot, so breadth counts as a single chain.');
+    }
+    const range = sensitivity.range[row.slug];
     dialog.appendChild(h('section', { class: 'detail-section' },
-      h('h3', { text: 'Implied value' }),
+      h('h3', { text: 'Implied value, multiplied out' }),
       h('div', { class: 'equation' },
         h('div', null, h('span', { text: 'TVL' }), h('b', { class: 'num', text: money(row.tvl_usd) })),
-        h('div', null, h('span', { text: 'Seven-day growth' }), h('b', { class: 'num', text: pct(row.change_7d) })),
-        h('div', null, h('span', { text: 'Age with no token' }), h('b', { class: 'num', text: ageText(row.age_days) })),
-        h('div', null, h('span', { text: 'Growth multiplier' }), h('b', { class: 'num', text: String(row.growth_multiplier) })),
-        h('div', null, h('span', { text: 'Maturity multiplier' }), h('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        h('div', null, h('span', { text: 'Implied value' }), h('b', { class: 'num', text: money(row.implied_value_usd) }))
+        h('div', null, h('span', { text: 'x Base multiple' }), h('b', { class: 'num', text: String(p.base) })),
+        h('div', null, h('span', { text: 'x Growth multiplier (' + pct(row.change_7d) + ' in 7d)' }), h('b', { class: 'num', text: p.growthMult.toFixed(4) })),
+        h('div', null, h('span', { text: 'x Maturity multiplier (age ' + ageText(row.age_days) + ')' }), h('b', { class: 'num', text: p.maturity.toFixed(2) })),
+        h('div', null, h('span', { text: 'x Breadth multiplier (' + chainCount + (chainCount === 1 ? ' chain' : ' chains') + ')' }), h('b', { class: 'num', text: p.breadth.toFixed(2) })),
+        h('div', null, h('span', { text: 'x Category multiplier (' + (row.category || 'Other') + ')' }), h('b', { class: 'num', text: p.category.toFixed(2) })),
+        h('div', { class: 'product' }, h('span', { text: '= Implied value' }), h('b', { class: 'num', text: money(row.implied_value_usd) }))
       ),
-      h('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + money(impliedValue(row, DATA.model)) + (impliedValue(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      h('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + money(p.implied) + (p.implied === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' }),
+      notes.length > 0
+        ? h('ul', { class: 'notes' }, notes.map(function (n) { return h('li', { text: n }); }))
+        : null,
+      h('p', { class: 'sub', text: range[0] === range[1]
+        ? 'Sensitivity: rank #' + row.rank + ' holds in every scenario below.'
+        : 'Sensitivity: across the scenarios below this protocol ranks between #' + range[0] + ' and #' + range[1] + ' (board rank #' + row.rank + ').' })
     ));
     dialog.appendChild(h('section', { class: 'detail-section' },
       h('h3', { text: 'Farm plan' }),
@@ -385,7 +502,10 @@
     shell.appendChild(intro());
     shell.appendChild(filterBar());
     shell.appendChild(state.tab === 'pre-token' ? boardView() : liveView());
-    if (state.tab === 'pre-token') shell.appendChild(modelBox());
+    if (state.tab === 'pre-token') {
+      shell.appendChild(modelBox());
+      shell.appendChild(sensitivityBox());
+    }
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);

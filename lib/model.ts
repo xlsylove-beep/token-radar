@@ -6,16 +6,24 @@
 // snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
 // the ranked board.
 //
-// Implied value follows only from the snapshot's own figures:
+// Implied value follows only from the snapshot's own figures (radar-2.1; the
+// arithmetic is radar-2's, the 2.1 release makes every step reproducible from
+// the dashboard):
 //
-//   base       = tvl_usd x BASE_MULTIPLE
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(base x growthMult x maturity))
+//   growth     = clamp(change_7d, -60, 120) per cent; a missing change counts as 0
+//   growthMult = 1 + (growth / 100) x weight, weight 0.6 up and 0.85 down:
+//                downside is punished harder than upside is rewarded
+//   maturity   = bands by age with no token: <90d 0.55, <180d 0.70, <365d 0.82,
+//                <730d 0.92, older 1.00; an unknown age counts as 0.82
+//   breadth    = 1 + 0.04 per extra chain, capped at +24% (7+ chains)
+//   category   = lending 1.10, dex/yield 1.08, perpetual 1.05, staking 1.03,
+//                bridge 0.95, everything else 1.00, by fee model, never by name
+//   implied    = max(1, round(tvl_usd x 0.25 x growthMult x maturity x breadth x category))
 //
-// The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
-// protocol name is ever special-cased: the same function scores every row.
+// The constants below are exactly the ones the formula reads: the dashboard
+// states them, recomputes every row from them in the page, and stress-tests
+// the ranking against them in its sensitivity view. No protocol name is ever
+// special-cased: the same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -40,43 +48,33 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the sandbox may change them. */
+/** The model's constants: every field here is read by the formula, and the dashboard states them all. */
 export interface ModelConstants {
   base_multiple: number;
-  growth_weight: number;
   growth_floor: number;
   growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
-  unknown_age_days: number;
-  breadth_per_chain: number;
-  breadth_max_extra: number;
   growth_up_weight: number;
   growth_down_weight: number;
+  breadth_per_chain: number;
+  breadth_max_extra: number;
 }
 
 export const MODEL: ModelConstants = {
   base_multiple: 0.25,
-  growth_weight: 0.5,
   growth_floor: -60,
   growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
-  maturity_days: 1095,
-  unknown_age_days: 365,
-  // radar-2 additions: breadth and category are small, documented multipliers.
-  // breadth: +4% per extra chain, capped at +24% (7+ chains).
-  // category: lending 1.10, dex/yield 1.08, perpetual 1.05, staking 1.03,
-  // bridge 0.95, all others 1.00. No protocol name is ever special-cased.
-  breadth_per_chain: 0.04,
-  breadth_max_extra: 6,
+  // Asymmetric growth: upside counts at 0.6, downside at 0.85.
   growth_up_weight: 0.6,
   growth_down_weight: 0.85,
+  // Breadth: +4% per extra chain, capped at +24% (7+ chains). Category is a
+  // fixed table in categoryMultiplier: lending 1.10, dex/yield 1.08,
+  // perpetual 1.05, staking 1.03, bridge 0.95, all others 1.00.
+  breadth_per_chain: 0.04,
+  breadth_max_extra: 6,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-2.1';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
